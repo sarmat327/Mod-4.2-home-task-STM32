@@ -50,6 +50,7 @@
 
 UART_HandleTypeDef huart2;
 I2C_HandleTypeDef hi2c1;
+static int32_t t_fine = 0;
 
 /* --- прийом по UART (заповнюється в перериванні) --- */
 static uint8_t rx_byte;                   /* один прийнятий байт */
@@ -332,13 +333,19 @@ static bool rtc_set(const rtc_time_t *t)
 static uint16_t dig_T1;
 static int16_t dig_T2, dig_T3;
 
+static uint16_t dig_P1;
+static int16_t dig_P2, dig_P3, dig_P4, dig_P5, dig_P6, dig_P7, dig_P8, dig_P9;
+
+
+
+
 /* Збирає 16-бітне число з двох байтів, де b[i] молодший, b[i+1] старший */
 #define LE16(b, i) ((uint16_t)((b)[(i) + 1] << 8 | (b)[(i)]))
 
 static bool bmp280_init(void)
 {
     uint8_t id = 0;
-    uint8_t c[6];
+    uint8_t c[24];
 
     /* 1. Перевірка ID: переконуємось, що за адресою 0x76 справді BMP280/BME280 */
     if (!i2c_reg_read(BMP_ADDR, 0xD0, &id, 1))
@@ -365,6 +372,19 @@ static bool bmp280_init(void)
     dig_T2 = (int16_t)LE16(c, 2);
     dig_T3 = (int16_t)LE16(c, 4);
 
+    /*збираємо змінні тиску*/
+    dig_P1 = LE16(c,6);
+    dig_P2 = (int16_t)LE16(c, 8);
+    dig_P3 = (int16_t)LE16(c, 10);
+    dig_P4 = (int16_t)LE16(c, 12);
+    dig_P5 = (int16_t)LE16(c, 14);
+    dig_P6 = (int16_t)LE16(c, 16);
+    dig_P7 = (int16_t)LE16(c, 18);
+    dig_P8 = (int16_t)LE16(c, 20);
+    dig_P9 = (int16_t)LE16(c, 22);
+
+
+
     /* 4. Налаштування. Спочатку config, потім ctrl_meas: запис у config
           у normal-режимі може ігноруватись, а ctrl_meas запускає вимірювання. */
     v = 0xA0; /* config: пауза між вимірюваннями 1000 мс, фільтр вимкнено */
@@ -372,7 +392,8 @@ static bool bmp280_init(void)
     {
         return false;
     }
-    v = 0x43; /* ctrl_meas: температура x2 (010), тиск пропустити (000), normal-режим (11) */
+    /*ctrl_meas був 0x43(0100 0011) став 0x47 (0100 1011)*/
+    v = 0x47; /* ctrl_meas: температура x2 (010), тиск пропустити (000), normal-режим (11) */
     return i2c_reg_write(BMP_ADDR, 0xF4, &v, 1);
 }
 
@@ -387,30 +408,54 @@ static int32_t bmp280_comp_T(int32_t adc_T)
                      12) *
                     ((int32_t)dig_T3)) >>
                    14;
-    int32_t t_fine = var1 + var2;
+    t_fine = var1 + var2;
     return (t_fine * 5 + 128) >> 8;
+}
+
+// Returns pressure in Pa as double. Output value of “96386.2” equals 96386.2 Pa = 963.862 hPa
+double BME280_compensate_P_double(int32_t adc_P)
+{
+double var1, var2, p;
+var1 = ((double)t_fine/2.0)-64000.0;
+var2 = var1 * var1 * ((double)dig_P6) / 32768.0;
+var2 = var2 + var1 * ((double)dig_P5) * 2.0;
+var2 = (var2/4.0)+(((double)dig_P4) * 65536.0);
+var1 = (((double)dig_P3) * var1 * var1 / 524288.0 + ((double)dig_P2) * var1) / 524288.0;
+var1 = (1.0 + var1 / 32768.0)*((double)dig_P1);
+if (var1 == 0.0)
+{
+return 0; // avoid exception caused by division by zero
+}
+p = 1048576.0-(double)adc_P;
+p = (p-(var2 / 4096.0)) * 6250.0 / var1;
+var1 = ((double)dig_P9) * p * p / 2147483648.0;
+var2 = p * ((double)dig_P8) / 32768.0;
+p = p + (var1 + var2 + ((double)dig_P7)) / 16.0;
+return p;
 }
 
 /* Читає температуру: 3 байти з 0xFA, збирає 20-бітне число і рахує °C.
    Повертає false, якщо зв'язку немає або вимірювання ще не готове. */
-static bool bmp280_read_temp(int32_t *temp_c100)
+static bool bmp280_read(int32_t *temp_c100, double *press_pa)
 {
-    uint8_t d[3];
+    uint8_t d[6];
 
-    if (!i2c_reg_read(BMP_ADDR, 0xFA, d, sizeof(d)))
+    if (!i2c_reg_read(BMP_ADDR, 0xF7, d, sizeof(d)))
     {
         return false;
     }
 
-    /* 20 біт: d[0] = біти 19..12, d[1] = біти 11..4, d[2] старші 4 біти = біти 3..0 */
-    int32_t adc_T = ((int32_t)d[0] << 12) | ((int32_t)d[1] << 4) | (d[2] >> 4);
+    /* d[0..2] = тиск (0xF7..0xF9), d[3..5] = температура (0xFA..0xFC) */
+    int32_t adc_P = ((int32_t)d[0] << 12) | ((int32_t)d[1] << 4) | (d[2] >> 4);
+    int32_t adc_T = ((int32_t)d[3] << 12) | ((int32_t)d[4] << 4) | (d[5] >> 4);
 
-    if (adc_T == 0x80000) /* значення після скидання: вимірювання ще не було */
+    if (adc_T == 0x80000 || adc_P == 0x80000) /* вимірювання ще не було або вимкнене */
     {
         return false;
     }
 
-    *temp_c100 = bmp280_comp_T(adc_T);
+    *temp_c100 = bmp280_comp_T(adc_T);          /* спочатку температура: оновлює t_fine */
+    *press_pa  = BME280_compensate_P_double(adc_P);
     return true;
 }
 
@@ -449,6 +494,9 @@ static const struct
     {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
     {'9', {0x06, 0x49, 0x49, 0x29, 0x1E}},
     {'C', {0x3E, 0x41, 0x41, 0x41, 0x22}},
+    {'P', {0x7F, 0x09, 0x09, 0x09, 0x06}},
+    {'h', {0x7F, 0x08, 0x04, 0x04, 0x78}},
+    {'a', {0x20, 0x54, 0x54, 0x54, 0x78}},
     {'T', {0x01, 0x01, 0x7F, 0x01, 0x01}},
 };
 
@@ -556,11 +604,13 @@ static bool oled_print_line(uint8_t line, const char *s)
    Змінюється й читається тільки з main(), тому volatile не потрібен. */
 static struct
 {
-    bool valid;        /* true після першого оновлення */
-    bool rtc_ok;       /* час прочитано без помилки */
+    bool valid;
+    bool rtc_ok;
     rtc_time_t time;
-    bool temp_ok;      /* температуру прочитано без помилки */
-    int32_t temp_c100; /* температура в сотих долях °C: 2345 = 23.45 °C */
+    bool temp_ok;
+    int32_t temp_c100;
+    bool press_ok;     /* тиск прочитано без помилки */
+    double p_pa;       /* тиск у Па: 101325.0 = 1013.25 гПа */
 } last;
 
 /* Перетворює температуру з сотих долей °C у текст: 2345 -> "23.45", -530 -> "-5.30" */
@@ -578,11 +628,12 @@ static void update_display(void)
 {
     rtc_time_t t;
     int32_t temp = 0;
+    double press = 0;
     char line[24];
     char tbuf[12];
 
     bool rtc_ok = rtc_read(&t);
-    bool temp_ok = bmp280_read_temp(&temp);
+    bool temp_ok = bmp280_read(&temp, &press);
 
     /* запам'ятовуємо результат для get-log */
     last.valid = true;
@@ -593,6 +644,9 @@ static void update_display(void)
     }
     last.temp_ok = temp_ok;
     last.temp_c100 = temp;
+
+    last.press_ok = temp_ok;
+    last.p_pa = press;
 
     /* рядок 0: час */
     if (rtc_ok)
@@ -627,6 +681,19 @@ static void update_display(void)
         strcpy(line, "T: --.-- C");
     }
     oled_print_line(2, line);
+
+      /* рядок 3: тиск */
+    if (temp_ok)
+    {
+        int32_t p_c100 = (int32_t)(press + 0.5); /* Па = соті частки гПа */
+        format_temp(tbuf, sizeof(tbuf), p_c100);
+        snprintf(line, sizeof(line), "P: %s hPa", tbuf);
+    }
+    else
+    {
+        strcpy(line, "P:---.--hPa");
+    }
+    oled_print_line(3, line);
 }
 
 /* Команда get-log: надсилає в UART один рядок журналу з останніх даних,
@@ -660,6 +727,19 @@ static void print_log(void)
     {
         printf("  T=error\r\n");
     }
+
+    if (last.temp_ok)
+    {
+        char tbuf[12];
+        format_temp(tbuf, sizeof(tbuf), last.p_pa);
+        printf("  P=%s hPa\r\n", tbuf);
+    }
+    else
+    {
+        printf("  P=error\r\n");
+    }
+
+
 }
 
 /* Розбирає команду з UART. Команди:
@@ -708,19 +788,22 @@ int main(void)
     printf("OLED + RTC + BME280 demo\r\n");
     printf("Commands: set-time DD:MM:YYYY HH:MM:SS | get-log\r\n");
 
-    uint8_t on = 0xA5;          /* увімкнути всі пікселі */
-    oled_cmd(&on, 1);
-    HAL_Delay(1000);
-    on = 0xA4;                  /* назад до нормального показу */
-    oled_cmd(&on, 1);
 
-    for (uint8_t a = 1; a < 128; a++)
-{
-    if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)(a << 1), 1, 10) == HAL_OK)
-    {
-        printf("found 0x%02X\r\n", a);
-    }
-}
+    /*ТЕСТ ДИСПЛЕЮ*/
+    // uint8_t on = 0xA5;          /* увімкнути всі пікселі */
+    // oled_cmd(&on, 1);
+    // HAL_Delay(1000);
+    // on = 0xA4;                  /* назад до нормального показу */
+    // oled_cmd(&on, 1);
+
+    /*СКАНЕР АДРЕСІВ I2C*/
+//     for (uint8_t a = 1; a < 128; a++)
+// {
+//     if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)(a << 1), 1, 10) == HAL_OK)
+//     {
+//         printf("found 0x%02X\r\n", a);
+//     }
+// }
 
     if (!oled_init())
     {
